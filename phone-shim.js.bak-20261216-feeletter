@@ -1,0 +1,215 @@
+/* Phone-only fixes for the laptop screens (static/app.js stays unchanged).
+   Loaded AFTER app.js. Handles what never goes through fetch():
+   - <img src="/api/..."> and <a href="/api/..."> (photos, PDFs, CSV export)
+   - PDFs: WebView can't show blob: PDFs or open windows -> save + share sheet
+   - laptop-only buttons hidden; fee email opens the phone's email app. */
+'use strict';
+(function () {
+  const P = () => (window.Capacitor && window.Capacitor.Plugins) || {};
+  const style = document.createElement('style');
+  style.textContent = '[data-act="pair"],[data-act="install"],[data-act="signout"],[data-act="so-folder"],' +
+    '#quietPill,.card:has(> .row > [data-act="pair"]){display:none!important}';
+  document.head.appendChild(style);
+
+  window.offlineBanner = function () {};
+
+  function b64(blob) {
+    return new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result).split(',')[1]);
+      r.onerror = rej; r.readAsDataURL(blob);
+    });
+  }
+  // Save a file to the app cache and open Android's share sheet (view / email / save).
+  async function shareBlob(blob, name) {
+    const { Filesystem, Share } = P();
+    if (!Filesystem || !Share) {            // browser: the web build's share sheet, else show the file
+      if (window.AssistWeb) { await window.AssistWeb.share(blob, name); return; }
+      window.location.href = URL.createObjectURL(blob); return;
+    }
+    const w = await Filesystem.writeFile({ path: name, data: await b64(blob), directory: 'CACHE' });
+    await Share.share({ title: name, files: [w.uri], dialogTitle: name });
+  }
+  window.phoneShareBlob = shareBlob;
+  const nameFor = (url, blob) => {
+    const u = new URL(url, location.origin);
+    const id = u.searchParams.get('booking_id') || u.pathname.split('/').filter(Boolean).slice(-2).join('-');
+    const ext = (blob.type.split('/')[1] || 'bin').replace('jpeg', 'jpg').replace('csv; charset=utf-8', 'csv');
+    return `${u.pathname.split('/').pop().replace(/\.\w+$/, '')}-${id}.${ext.split(';')[0]}`;
+  };
+
+  // PDFs from invoices / receipts
+  let lastPdfName = 'document.pdf';
+  window.openPdfBlob = function (blob) { shareBlob(blob, lastPdfName).catch((e) => toast(String(e.message || e))); };
+  window.open = function (url) {
+    if (!url) return null;                     // app.js pre-opens a blank tab for PDFs
+    window.location.href = url;                // Capacitor hands external sites to the browser
+    // A stand-in "tab" so app.js does not report the page as blocked, and can re-open it.
+    const go = (u) => { if (u) window.location.href = u; };
+    return { closed: false, focus() {}, close() {}, location: { get href() { return url; }, set href(u) { url = u; go(u); }, replace: (u) => { url = u; go(u); } } };
+  };
+  const _fetch = window.fetch;
+  window.fetch = function (input, init) {
+    const url = typeof input === 'string' ? input : input.url;
+    const m = /\/api\/assist-billing\/(invoice|receipt)(\.pdf)?\b/.exec(url);
+    if (m) {
+      let id = new URL(url, location.origin).searchParams.get('booking_id');
+      try { if (!id && init && init.body) id = JSON.parse(init.body).booking_id; } catch (e) { /* */ }
+      lastPdfName = `${m[1] === 'receipt' ? 'Receipt' : 'Invoice'}-${id || 'x'}.pdf`;
+    }
+    return _fetch(input, init);
+  };
+
+  // <img src="/api/..."> -> blob URLs through the on-phone API
+  async function fixImg(img) {
+    const src = img.getAttribute('src') || '';
+    if (!src.startsWith('/api/') || img.dataset.phoneSrc === src) return;
+    img.dataset.phoneSrc = src;
+    try {
+      const r = await window.fetch(src);
+      if (!r.ok) { img.alt = 'No photo on the phone'; return; }
+      img.src = URL.createObjectURL(await r.blob());
+      img.dataset.phoneSrc = img.getAttribute('src');
+    } catch (e) { /* leave broken */ }
+  }
+  new MutationObserver((muts) => {
+    for (const m of muts) {
+      if (m.type === 'attributes' && m.target.tagName === 'IMG') fixImg(m.target);
+      m.addedNodes && m.addedNodes.forEach((n) => {
+        if (n.nodeType !== 1) return;
+        if (n.tagName === 'IMG') fixImg(n);
+        n.querySelectorAll && n.querySelectorAll('img[src^="/api/"]').forEach(fixImg);
+      });
+    }
+  }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] });
+
+  // <a href="/api/..."> (full-size photo, "Open the PDF") and the CSV export
+  async function openApi(url) {
+    const r = await window.fetch(url);
+    if (!r.ok) { toast('Not available on the phone.'); return; }
+    const blob = await r.blob();
+    await shareBlob(blob, nameFor(url, blob));
+  }
+  document.addEventListener('click', (ev) => {
+    const a = ev.target.closest && ev.target.closest('a[href^="/api/"]');
+    if (a) { ev.preventDefault(); ev.stopPropagation(); openApi(a.getAttribute('href')).catch((e) => toast(String(e.message || e))); return; }
+    const csv = ev.target.closest && ev.target.closest('[data-act="bill-csv"]');
+    if (csv) {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      openApi(`/api/assist-billing/export.csv?from=${isoDay(-400)}&to=${isoDay(0)}`).catch((e) => toast(String(e.message || e)));
+      return;
+    }
+    // Fee email: no Hotmail on the phone yet -> open the phone's email app, filled in.
+    const d = ev.target.closest && ev.target.closest('[data-act="oop-draft"]');
+    if (d) {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      const body = oopBody(Number(d.dataset.id)), st = $('#oStatus');
+      if (!body.email) { st.textContent = "Type the patient's email."; return; }
+      if (!Number(body.amount)) { st.textContent = 'Enter the out-of-pocket amount.'; return; }
+      api('/api/assistant-fee/draft', { method: 'POST', body, allow: [400, 409, 502] }).then((r) => {
+        if (r && r.mailto) { window.location.href = r.mailto; dismissDialog(); oopMark(Number(d.dataset.id), 'draft', true).catch(() => {}); }
+        else st.textContent = (r && r.error) || 'Could not make the email.';
+      });
+    }
+  }, true);
+
+  // Relabel the fee-email button once its dialog opens.
+  new MutationObserver(() => {
+    document.querySelectorAll('[data-act="oop-draft"]').forEach((b) => {
+      if (b.textContent !== 'Open in email app') b.textContent = 'Open in email app';
+    });
+  }).observe(document.body, { childList: true, subtree: true });
+
+  // New-user Android app: an installed app does not update by itself. It carries a build stamp
+  // (version.json, written at build time) and compares it with the one on the download page;
+  // when that one is newer it says so, with a button to the download. Nothing about the person is sent.
+  (function updates() {
+    const C = window.Capacitor;
+    if (!C || !(C.isNativePlatform && C.isNativePlatform())) return;
+    let mine = null, last = 0;
+    const look = async () => {
+      if (Date.now() - last < 30 * 60 * 1000 || document.getElementById('appUpdate')) return;
+      last = Date.now();
+      try {
+        if (!mine) mine = await (await fetch('version.json', { cache: 'no-store' })).json();
+        if (!mine || !mine.build || !mine.check) return;
+        const there = await (await fetch(mine.check + 'version.json?t=' + Date.now(), { cache: 'no-store' })).json();
+        if (!there || !(String(there.build) > String(mine.build))) return;
+        const d = document.createElement('div');
+        d.id = 'appUpdate';
+        d.style.cssText = 'position:fixed;left:8px;right:8px;top:8px;z-index:10001;background:#1B3464;color:#fff;border-radius:12px;padding:12px 14px;font:600 15px/1.35 system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.35);display:flex;flex-wrap:wrap;gap:8px;align-items:center';
+        d.innerHTML = '<span style="flex:1;min-width:170px">A newer version of Assist is ready. Your records stay on this phone.</span>' +
+          '<button type="button" id="appUpdateGo" style="background:#fff;color:#1B3464;font-weight:800;border:0;border-radius:9px;padding:9px 14px">Get it</button>' +
+          '<button type="button" id="appUpdateNo" style="background:transparent;color:#fff;border:1px solid #fff;border-radius:9px;padding:9px 12px">Later</button>';
+        document.body.appendChild(d);
+        d.querySelector('#appUpdateNo').onclick = () => d.remove();
+        d.querySelector('#appUpdateGo').onclick = () => { d.remove(); window.location.href = mine.check; };
+      } catch (e) { /* no connection, or this build carries no stamp */ }
+    };
+    setTimeout(look, 4000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) look(); });
+  })();
+
+  // Capture: a photo taken with "Take photo" is also kept in the phone's gallery (Pictures/Assist),
+  // so it is still there if the reading fails or it has to be put in again. Android app only:
+  // a web page (the iPhone version) is not allowed to write to Photos by itself.
+  document.addEventListener('change', (ev) => {
+    const el = ev.target;
+    if (!el || el.id !== 'capCamera' || !el.files || !el.files.length) return;
+    const C = window.Capacitor;
+    if (!C || !(C.isNativePlatform && C.isNativePlatform())) return;
+    let P = null;
+    try { P = (C.Plugins && C.Plugins.SoWeb) || (C.registerPlugin ? C.registerPlugin('SoWeb') : null); } catch (e) { P = null; }
+    if (!P || !P.savePhoto) return;
+    Array.from(el.files).forEach((f) => {
+      const rd = new FileReader();
+      rd.onload = () => {
+        const t = new Date(), two = (n) => String(n).padStart(2, '0');
+        const name = `assist-${t.getFullYear()}${two(t.getMonth() + 1)}${two(t.getDate())}-${two(t.getHours())}${two(t.getMinutes())}${two(t.getSeconds())}.jpg`;
+        P.savePhoto({ base64: String(rd.result).split(',')[1] || '', type: f.type || 'image/jpeg', name })
+          .catch((e) => { console.warn('gallery copy', e); if (typeof toast === 'function') toast('The photo could not be copied to your gallery: ' + (e && e.message ? e.message : e), 7000); });
+      };
+      rd.readAsDataURL(f);
+    });
+  }, true);
+
+  // Capture: choose photos already in the phone's gallery. An images-only chooser opens the
+  // gallery; the existing "photo or PDF" chooser opens the Files browser instead.
+  (function gallery() {
+    const fileBtn = document.querySelector('[data-act="cap-file"]'), capFile = document.getElementById('capFile');
+    if (!fileBtn || !capFile || document.getElementById('capGallery')) return;
+    const pick = document.createElement('input');
+    pick.type = 'file'; pick.id = 'capGallery'; pick.accept = 'image/*'; pick.multiple = true; pick.hidden = true;
+    const btn = document.createElement('button');
+    // The photo app is "Gallery" on Android and "Photos" on an iPhone.
+    const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    btn.type = 'button'; btn.id = 'capGalleryBtn'; btn.textContent = apple ? '🖼 From Photos' : '🖼 From gallery';
+    fileBtn.parentNode.insertBefore(btn, fileBtn);
+    fileBtn.textContent = 'Choose file or PDF';
+    capFile.parentNode.insertBefore(pick, capFile);
+    // hand the chosen photos to the app's own upload path
+    const give = (files) => {
+      if (!files.length) return;
+      const dt = new DataTransfer(); files.forEach((f) => dt.items.add(f));
+      capFile.files = dt.files;
+      capFile.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const C = window.Capacitor || {};
+    const native = () => { try { return (C.Plugins && C.Plugins.Gallery) || (C.isNativePlatform && C.isNativePlatform() && C.registerPlugin ? C.registerPlugin('Gallery') : null); } catch (e) { return null; } };
+    btn.addEventListener('click', async () => {
+      const G = native();
+      if (!G) return pick.click();                     // browser / iPhone: the system offers the photo library
+      try {
+        // Android app: open the Gallery app itself (a web chooser opens the document browser).
+        const r = await G.pick();
+        give((r.photos || []).map((p, i) => {
+          const bin = atob(p.base64), u = new Uint8Array(bin.length);
+          for (let k = 0; k < bin.length; k++) u[k] = bin.charCodeAt(k);
+          const ext = /png/.test(p.type) ? 'png' : /webp/.test(p.type) ? 'webp' : /hei[cf]/.test(p.type) ? 'heic' : 'jpg';
+          return new File([u], `gallery-${Date.now()}-${i + 1}.${ext}`, { type: p.type || 'image/jpeg' });
+        }));
+      } catch (e) { pick.click(); }
+    });
+    pick.addEventListener('change', () => { const fs = Array.from(pick.files); pick.value = ''; give(fs); });
+  })();
+})();

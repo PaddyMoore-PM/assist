@@ -36,9 +36,9 @@ You can pay by EFT to:
   Account no.: ${I.bank.acct}
   Reference: ${payReference(d.patient_name,d.service_date)||d.invoice_no}
 
-Payment is due within 14 days.
+`+(settings().fresh?"":`Payment is due within 14 days.
 
-This amount is not covered by Medicare or your health fund. Their benefits for my item numbers are claimed separately and you don't need to do anything about those.
+`)+`This amount is not covered by Medicare or your health fund. Their benefits for my item numbers are claimed separately and you don't need to do anything about those.
 
 If you have any questions, just reply to this email.
 
