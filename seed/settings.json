@@ -1,0 +1,26 @@
+{
+  "_comment": "New-user build: no details bundled. The person types their own in on first start.",
+  "fresh": true,
+  "invoice": {
+    "name": "",
+    "title_line": "Surgical Assistant",
+    "abn": "",
+    "ahpra": "",
+    "default_provider": "",
+    "email": "",
+    "bank": {
+      "bank": "",
+      "name": "",
+      "bsb": "",
+      "acct": ""
+    },
+    "item_code": "GAP FEE-ASSIST",
+    "item_desc": "SURGICAL ASSISTANT GAP FEE, NOT COVERED BY MEDICARE OR YOUR HEALTH FUND",
+    "provider_by_site": [],
+    "fee_bcc": "",
+    "own_emails": []
+  },
+  "capture": {
+    "retention_days": 90
+  }
+}
