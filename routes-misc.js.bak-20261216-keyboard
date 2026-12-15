@@ -1,0 +1,349 @@
+/* Assist phone app — misc routes: sign-in, assisting requests, fee letter,
+   the More tab's status cards, and the email-sweep stubs.
+   Ported from the laptop app (C:\MooreOS\assist-app): core.py (session),
+   hub_routes.py (assist-requests ≈1300–1420, mail-watch, hotmail/xero status,
+   notify log, assistant-fee ≈2084–2520), assist_requests.py (accept/decline),
+   surgeonline_lists.py (so-feed).
+   No AI, no network. Everything mail / Xero / Surgeonline answers "not on the
+   phone yet" in the shape app.js expects. Status codes 502/503/504 are never
+   used here: app.js shows its "Can't reach the assist app" banner for those. */
+'use strict';
+(function () {
+  const L = window.LocalAPI;
+  const { route, reply, all, get, run, tx, hasTable, nowIso } = L;
+
+  const NOT_ON_PHONE = 'not on the phone yet - coming with the email update';
+  const SO_NOT_ON_PHONE = "Surgeonline isn't connected on the phone yet.";
+  const HOTMAIL_NOT_ON_PHONE = "Hotmail isn't connected on the phone yet.";
+
+  // mail_sources.status() — nothing is connected on the phone.
+  function mailStatus() {
+    return {
+      tenant: { configured: false, mailboxes: [] },
+      personal: { configured: false, linked: false, account: '' },
+      gmail: { configured: false, account: '' },
+      active: [],
+      phone: true,
+    };
+  }
+
+  // ── sign in (core.py) ──────────────────────────────────────────────────────
+  // The phone is Patrick's own device: always signed in, no passphrase.
+  route('GET', '/api/session', () => ({ authed: true, demo: false, background: false }));
+  route('POST', '/api/login', () => ({ ok: true }));
+  route('POST', '/api/logout', () => ({ ok: true }));
+  // app.js puts p.svg in a dialog; an error instead shows as a toast, which is the
+  // honest answer here (a 401 would bounce to sign-in, so 400).
+  route('POST', '/api/pair', () => reply(400, {
+    ok: false, error: 'This phone app is always signed in - no QR pairing needed.',
+  }));
+
+  // ── assisting requests (hub_routes.py + assist_requests.py) ───────────────
+  function ensureRequestTables() {
+    run(`CREATE TABLE IF NOT EXISTS assist_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, internet_message_id TEXT, conversation_id TEXT,
+      source TEXT, from_addr TEXT, from_name TEXT, subject TEXT, received_at TEXT, web_link TEXT,
+      surgeon TEXT, surgeon_key TEXT, hospital TEXT, list_date TEXT, date_text TEXT,
+      session_part TEXT, procedures TEXT, summary TEXT, confidence REAL, status TEXT,
+      decided_at TEXT, decided_by TEXT, decided_quote TEXT, session_id INTEGER, created_at TEXT)`);
+    run(`CREATE TABLE IF NOT EXISTS assist_request_seen (
+      internet_message_id TEXT PRIMARY KEY, source TEXT, subject TEXT, processed_at TEXT, outcome TEXT)`);
+  }
+  let tablesChecked = false;
+  function ensureOnce() {
+    if (tablesChecked) return;
+    if (!hasTable('assist_requests') || !hasTable('assist_request_seen')) ensureRequestTables();
+    tablesChecked = true;
+  }
+
+  // surgeon_key / surgeon_matches — same rules as assist_requests.py.
+  const TITLE_RE = /^\s*(a\/?\s*prof(essor)?|assoc(iate)?\s+prof(essor)?|prof(essor)?|dr|doctor|mr|mrs|ms|miss|sir)\b[.\s]*/i;
+  function surgeonKey(name) {
+    let s = String(name || '').trim(), prev = null;
+    while (s !== prev) { prev = s; s = s.replace(TITLE_RE, ''); }
+    s = s.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ');
+    return s.replace(/\s+/g, ' ').trim();
+  }
+  function surgeonMatches(a, b) {
+    const ta = surgeonKey(a).split(' ').filter(Boolean), tb = surgeonKey(b).split(' ').filter(Boolean);
+    if (!ta.length || !tb.length) return false;
+    if (ta[ta.length - 1] !== tb[tb.length - 1]) return false;
+    const ga = ta.slice(0, -1), gb = tb.slice(0, -1);
+    if (!ga.length || !gb.length) return true;
+    const x = ga[0], y = gb[0];
+    return x === y || x.startsWith(y) || y.startsWith(x);
+  }
+
+  function findAssistSession(listDate, surgeon) {
+    const rows = all("SELECT * FROM surg_sessions WHERE session_date = ? AND kind = 'assist' AND status = 'active'", [listDate]);
+    return rows.find((r) => surgeonMatches(r.surgeon || '', surgeon)) || null;
+  }
+  function findOrCreateAssistSession(listDate, surgeon, hospital, note) {
+    const sess = findAssistSession(listDate, surgeon);
+    if (sess) return [sess, false];
+    surgeon = String(surgeon || '').trim();
+    const hosp = (String(hospital || '').trim() || '?').slice(0, 12);
+    const label = surgeon ? 'Assisting — ' + surgeon : 'Assisting';
+    const r = run("INSERT INTO surg_sessions (session_date, hospital, label, note, template_key, status, created_at, kind, surgeon) " +
+      "VALUES (?,?,?,?, NULL, 'active', ?, 'assist', ?)", [listDate, hosp, label, note, nowIso(), surgeon || null]);
+    return [get('SELECT * FROM surg_sessions WHERE id = ?', [r.lastId]), true];
+  }
+  function clashNote(listDate, excludeId) {
+    const rows = all("SELECT id, label, hospital, kind FROM surg_sessions WHERE session_date = ? AND status = 'active'", [listDate]);
+    const others = rows.filter((r) => r.id !== excludeId);
+    if (!others.length) return '';
+    return 'ALSO ON THIS DAY: ' + others.map((r) => `${String(r.label || '').trim() || 'list'} (${r.hospital})`).join('; ');
+  }
+  function acceptRequest(req, by, quote = '') {
+    const listDate = String(req.list_date || '').slice(0, 10);
+    if (!listDate) return { ok: false, error: 'no date on this request - open the email and add the session by hand' };
+    const bits = [`Assisting ${req.surgeon || 'surgeon'}`];
+    if (req.session_part) bits.push(String(req.session_part) + ' session');
+    if (req.procedures) bits.push(String(req.procedures));
+    bits.push(`accepted ${nowIso().slice(0, 10)} via ${by}`);
+    if (quote) bits.push(`"${quote.trim().slice(0, 120)}"`);
+    if (req.from_addr) bits.push('rooms: ' + String(req.from_addr));
+    bits.push('THEATRE LIST NOT YET RECEIVED - patients import when it arrives');
+    const [sess, created] = findOrCreateAssistSession(listDate, req.surgeon || '', req.hospital || '', bits.join(' · '));
+    const clash = clashNote(listDate, sess.id);
+    if (created && clash) run('UPDATE surg_sessions SET note = ? WHERE id = ?', [(sess.note || '') + ' · ' + clash, sess.id]);
+    run("UPDATE assist_requests SET status = 'accepted', decided_at = ?, decided_by = ?, decided_quote = ?, session_id = ? WHERE id = ?",
+      [nowIso(), by, (quote || '').slice(0, 200), sess.id, req.id]);
+    return { ok: true, session_id: sess.id, created, session_date: listDate, clash };
+  }
+
+  route('GET', '/api/assist-requests', (req) => {
+    ensureOnce();
+    const want = String(req.query.status || 'pending').trim().toLowerCase();
+    let limit = parseInt(req.query.limit || 50, 10) || 50;
+    limit = Math.max(1, Math.min(limit, 200));
+    const sql = 'SELECT * FROM assist_requests WHERE 1=1 ' + (want === 'all' ? '' : 'AND status = ? ') +
+      "ORDER BY COALESCE(list_date, '9999') ASC, received_at DESC LIMIT ?";
+    const rows = all(sql, (want === 'all' ? [] : [want]).concat([limit]));
+    const counts = {};
+    all('SELECT status, COUNT(*) n FROM assist_requests GROUP BY status').forEach((r) => { counts[r.status] = r.n; });
+    return { ok: true, requests: rows, counts, mail: mailStatus() };
+  });
+
+  route('POST', '/api/assist-requests/accept', (req) => {
+    ensureOnce();
+    const p = req.body || {};
+    if (!p.id) return reply(400, { error: 'id required' });
+    const row = get('SELECT * FROM assist_requests WHERE id = ?', [p.id]);
+    if (!row) return reply(404, { error: 'request not found' });
+    if (row.status === 'accepted' && row.session_id) return { ok: true, already: true, session_id: row.session_id };
+    for (const f of ['hospital', 'surgeon']) if (String(p[f] || '').trim()) row[f] = String(p[f]).trim();
+    if (String(p.date || '').trim()) row.list_date = String(p.date).trim().slice(0, 10);
+    const res = tx(() => acceptRequest(row, p.by || 'dashboard'));
+    return res.ok ? res : reply(400, res);
+  });
+
+  route('POST', '/api/assist-requests/decline', (req) => {
+    ensureOnce();
+    const p = req.body || {};
+    if (!p.id) return reply(400, { error: 'id required' });
+    const row = get('SELECT * FROM assist_requests WHERE id = ?', [p.id]);
+    if (!row) return reply(404, { error: 'request not found' });
+    run("UPDATE assist_requests SET status = 'declined', decided_at = ?, decided_by = ?, decided_quote = ? WHERE id = ?",
+      [nowIso(), p.by || 'dashboard', '', row.id]);
+    return { ok: true };
+  });
+
+  route('GET', '/api/assist-requests/scan-status', () => {
+    ensureOnce();
+    const recent = all('SELECT * FROM assist_request_seen ORDER BY processed_at DESC LIMIT 15');
+    return { ok: true, running: false, last_run: null, last_result: null, recent, mail: mailStatus() };
+  });
+
+  // ── email sweeps: stubs. app.js sweepEmails() shows "Lists: <error> · Requests: <error>".
+  const sweepStub = () => ({ ok: false, phone: true, error: NOT_ON_PHONE });
+  route('POST', '/api/assist-requests/scan-now', sweepStub);
+  route('POST', '/api/assist-lists/scan-now', sweepStub);
+  route('GET', '/api/assist-lists/scan-status', () => ({
+    ok: true, running: false, last_run: null, last_result: null,
+    recent: hasTable('assist_list_emails') ? all('SELECT * FROM assist_list_emails ORDER BY processed_at DESC LIMIT 15') : [],
+  }));
+
+  // ── Surgeonline: not on the phone yet ──────────────────────────────────────
+  // /api/so-feed: an error makes loadSoFeed() hide the card (an empty 200 would
+  // render "Read not yet ... new lists are pushed to your phone", which is untrue).
+  // 501 is deliberately not one of the 502/503/504 codes that raise the offline banner.
+  route('GET', '/api/so-feed', () => reply(501, { ok: false, phone: true, error: SO_NOT_ON_PHONE }));
+  route('POST', '/api/so-feed/refresh', () => reply(501, { ok: false, phone: true, error: SO_NOT_ON_PHONE }));
+  route('POST', '/api/so-feed/:olid/open', () => reply(501, { ok: false, phone: true, error: SO_NOT_ON_PHONE }));
+  // Billing tab's "Check Surgeonline" / "so-done": app.js toasts 'Surgeonline: ' + error.
+  // (If routes-billing.js registers this too, its handler wins: it loads first.)
+  route('POST', '/api/surgeonline/sync', () => ({ ok: false, phone: true, error: SO_NOT_ON_PHONE }));
+  route('GET', '/api/surgeonline/sync', () => ({
+    ok: true, status: { configured: false, running: false, last_run: null, phone: true }, unmatched: [],
+  }));
+
+  // ── More tab ───────────────────────────────────────────────────────────────
+  route('GET', '/api/hotmail/status', () => ({
+    ok: true, configured: false, linked: false, account: '', signed_in_as: '',
+    cached_accounts: [], problem: HOTMAIL_NOT_ON_PHONE, wrong_account: false,
+    cache_path: '', cache_exists: false, cache_bytes: 0, phone: true,
+  }));
+
+  // Laptop also returns `settings` (tenant + bank account from app_kv); app.js never
+  // reads it, so it is left out here rather than echo account details.
+  route('GET', '/api/xero/status', () => ({
+    ok: true, configured: false, linked: false, tenant_id: '', tenant_name: '',
+    linked_at: null, token_obtained_at: null, last_refresh: null,
+    last_error: "Xero isn't connected on the phone yet.", scopes: '', phone: true,
+  }));
+
+  const notifyRow = (r) => ({ id: r.id, to: r.to_client, from: r.from_sender, message: r.message,
+    sent_at: r.sent_at, read_at: r.read_at, read_by: r.read_by });
+  route('GET', '/api/notify/log', (req) => {
+    if (!hasTable('notify_messages')) return { ok: true, messages: [] };
+    const rawIds = String(req.query.ids || '').trim();
+    if (rawIds) {
+      const ids = rawIds.split(',').map((x) => x.trim()).filter((x) => /^\d+$/.test(x)).map(Number);
+      if (!ids.length) return { ok: true, messages: [] };
+      return { ok: true, messages: all(`SELECT * FROM notify_messages WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id DESC`, ids).map(notifyRow) };
+    }
+    let limit = parseInt(req.query.limit || 100, 10);
+    if (isNaN(limit)) limit = 100;
+    limit = Math.min(limit, 500);
+    return { ok: true, messages: all('SELECT * FROM notify_messages ORDER BY id DESC LIMIT ?', [limit]).map(notifyRow) };
+  });
+
+  route('GET', '/api/mail-watch', (req) => {
+    const base = { ok: true, status: { running: false, last_run: null, last_result: null, phone: true }, mail: mailStatus() };
+    if (!hasTable('mail_watches')) return Object.assign(base, { watches: [], hits: [] });
+    const include = ['1', 'true', 'yes'].includes(String(req.query.all || ''));
+    const watches = all(`SELECT * FROM mail_watches ${include ? '' : 'WHERE active = 1'} ORDER BY id DESC`).map((w) => {
+      for (const k of ['from_domains', 'from_addresses', 'subject_contains']) {
+        try { w[k] = JSON.parse(w[k] || '[]'); } catch (e) { w[k] = []; }
+      }
+      return w;
+    });
+    const hits = hasTable('mail_watch_hits')
+      ? all('SELECT h.*, w.label FROM mail_watch_hits h JOIN mail_watches w ON w.id = h.watch_id ORDER BY h.id DESC LIMIT ?', [25])
+      : [];
+    return Object.assign(base, { watches, hits });
+  });
+
+  // ── assistant-fee (out-of-pocket) letter ───────────────────────────────────
+  const me = () => (L.me ? L.me() : {});
+  const feeSubject = () => 'Your Surgical Assistant - ' + (me().name || '');
+  const feeBcc = () => String(me().fee_bcc || '').trim();
+  const plainName = () => String(me().name || '').replace(/^\s*(a\/?prof|prof|dr|mr|mrs|ms|miss)\.?\s+/i, '').trim();
+  // Byte-for-byte the laptop's ASSIST_FEE_TEMPLATE (hub_routes.py), Python {field} placeholders.
+  const ASSIST_FEE_TEMPLATE = "<div style=\"font-family:Arial,Helvetica,sans-serif; font-size:15px; line-height:1.55; color:#222222; max-width:640px\">\n<p style=\"margin:0 0 14px\">Dear {name},</p>\n<p style=\"margin:0 0 14px\">Your surgeon, {surgeon}, has asked me to assist at your operation on {date} at {hospital}. This email explains what I do and what it will cost you, so that nothing about the account comes as a surprise afterwards.</p>\n<p style=\"margin:0 0 6px; font-weight:bold\">Why your operation has an assistant</p>\n<p style=\"margin:0 0 14px\">Some operations cannot be done safely by one surgeon alone, and Medicare decides which ones. Yours is one of them. The assistant is scrubbed at the table for the whole operation &mdash; holding and positioning tissue, controlling bleeding, driving the camera and handling instruments &mdash; so your surgeon can give full attention to the operation itself.</p>\n<p style=\"margin:0 0 14px\">In most theatres that role is filled by a junior doctor or a general practitioner. In yours it will be filled by a consultant surgeon who has been operating since 2002. Your surgeon is the specialist in the operation you are having and leads it from start to finish. What I bring is knowing what is about to be needed, having it ready and to make the operation as easy as possible.</p>\n<p style=\"margin:0 0 6px; font-weight:bold\">What it will cost you</p>\n<p style=\"margin:0 0 14px\">Medicare values assistance at surgery at one-fifth of the operation, and I charge up to 20% of your surgeon&rsquo;s total fee.</p>\n<p style=\"margin:0 0 14px; padding:12px 14px; background:#eef4f5; border-left:3px solid #0f5b6b\"><span style=\"color:#3d4a4f\">Your estimated out-of-pocket cost:</span> <strong style=\"font-size:17px; color:#0b434f\">{amount}</strong></p>\n<p style=\"margin:0 0 14px\">Medicare and your health fund pay their share directly to me, so that is the only amount you need to pay. There is nothing to pay beforehand.</p>\n<p style=\"margin:0 0 14px; padding:12px 14px; background:#eef4f5; border-left:3px solid #0f5b6b\"><strong style=\"font-size:16px; color:#0b434f\">I will send you an itemised account after your operation.</strong><br>It will come either by email from me or from Surgeonline, the billing service that manages my accounts. An invoice from Surgeonline is my account, not a separate charge. The account will tell you how to pay, and payment is due within 14 days of receiving it.</p>\n<p style=\"margin:0 0 14px\">This is an estimate. If your surgeon finds they need to do more, or less, than was planned, the account changes and I will tell you.</p>\n<p style=\"margin:0 0 20px\">If anything here is unclear, please reply to this email.</p>\n<p style=\"margin:0 0 14px\">Kind regards,</p>\n<p style=\"margin:0 0 8px\"><img src=\"cid:pmsig\" alt=\"Patrick Moore\" width=\"200\" style=\"width:200px; max-width:200px; height:auto; border:0\"></p>\n</div>";
+
+  function pyFloat(v) {
+    const s = String(v).replace(/\$/g, '').replace(/,/g, '').trim();
+    if (!s || !/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s)) return null;
+    const n = Number(s);
+    return isFinite(n) ? n : null;
+  }
+  const commas = (s) => s.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  function feeMoney(v) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = pyFloat(v);
+    if (n === null) return null;
+    const neg = n < 0 ? '-' : '', a = Math.abs(n);
+    if (Math.abs(n - Math.round(n)) < 0.005) return '$' + neg + commas(Math.round(a).toFixed(0));
+    const [i, d] = a.toFixed(2).split('.');
+    return '$' + neg + commas(i) + '.' + d;
+  }
+  const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  function feeDate(iso) {
+    if (!iso) return null;
+    const m = String(iso).slice(0, 10).match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (!m) return null;
+    const y = +m[1], mo = +m[2], d = +m[3];
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+    return `${DAYS[dt.getUTCDay()]} ${d} ${MONTHS[mo - 1]} ${y}`;
+  }
+  // assist_invoice.pay_reference: '2511 THOMSON' (DDMM + SURNAME, max 18 chars).
+  function payReference(raw, serviceDate) {
+    const name = String(raw || '').trim();
+    let sur;
+    if (name.includes(',')) sur = name.split(',')[0];
+    else { const w = name.split(/\s+/).filter(Boolean); sur = w.length ? w[w.length - 1] : ''; }
+    sur = sur.replace(/[^A-Za-z]/g, '').toUpperCase();
+    const m = String(serviceDate || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const ddmm = m ? m[3] + m[2] : '';
+    return sur ? `${ddmm} ${sur}`.trim().slice(0, 18) : '';
+  }
+  function feeBuild(payload) {
+    let amount = payload.amount;
+    if (amount === null || amount === undefined || amount === '') {
+      const soop = pyFloat(payload.surgeon_oop === undefined || payload.surgeon_oop === null ? '' : payload.surgeon_oop);
+      amount = soop === null ? null : soop / 5.0;
+    }
+    const name = String(payload.name || '').trim();
+    const first = name.includes(',') ? name.split(',').slice(1).join(',').trim() : (name ? name.split(' ')[0] : '');
+    const v = {
+      first_name: first,
+      surgeon: String(payload.surgeon || '').trim(),
+      hospital: String(payload.hospital || '').trim(),
+      date_long: feeDate(payload.opdate),
+      amount: feeMoney(amount),
+      reference: payReference(name, String(payload.opdate || '').slice(0, 10)) || null,
+    };
+    const f = (key, ph) => (v[key] ? String(v[key]).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : ph);
+    const fields = { name: f('first_name', '[patient name]'), surgeon: f('surgeon', '[surgeon]'), date: f('date_long', '[date of surgery]'),
+      hospital: f('hospital', '[hospital]'), amount: f('amount', '[amount]'), reference: f('reference', '[reference]') };
+    const html = ASSIST_FEE_TEMPLATE.replace('alt=\"Patrick Moore\"', 'alt=\"' + plainName().replace(/["<>&]/g, '') + '\"').replace(/\{(\w+)\}/g, (m, k) => (k in fields ? fields[k] : m));
+    return [v, html];
+  }
+  const missingOf = (v) => Object.keys(v).filter((k) => !v[k]);
+
+  // The letter as plain text, for a mailto: / share-sheet fallback.
+  const ENT = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ', mdash: '—', ndash: '–', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“' };
+  function htmlToText(html) {
+    return String(html)
+      .replace(/<img[^>]*alt="([^"]*)"[^>]*>/gi, '$1')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p>/gi, '\n\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&(#?\w+);/g, (m, e) => (e in ENT ? ENT[e] : m))
+      .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  route('POST', '/api/assistant-fee/preview', (req) => {
+    const [v, html] = feeBuild(req.body || {});
+    return {
+      ok: true, subject: feeSubject(), html, amount: v.amount, missing: missingOf(v),
+      // As the laptop reports when Hotmail is not linked: app.js then shows "⚠ " + hotmail_problem.
+      mailbox: '', mailbox_note: 'phone',
+      hotmail_problem: HOTMAIL_NOT_ON_PHONE + ' "Save to Hotmail drafts" can\'t save a draft from the phone yet.',
+      signature: false, phone: true,
+    };
+  });
+
+  // No mail API on the phone. 409 is in app.js's allow list for this call, so it
+  // shows r.error in the dialog. The body also carries a ready mailto: link and the
+  // plain-text letter, so a shim can open the phone's mail app instead.
+  route('POST', '/api/assistant-fee/draft', (req) => {
+    const p = req.body || {};
+    const to = String(p.email || '').trim();
+    if (!to) return reply(400, { ok: false, error: 'patient email required' });
+    const [v, html] = feeBuild(p);
+    const text = htmlToText(html);
+    const mailto = 'mailto:' + encodeURIComponent(to).replace(/%40/g, '@') +
+      '?subject=' + encodeURIComponent(feeSubject()) + (feeBcc() ? '&bcc=' + encodeURIComponent(feeBcc()).replace(/%40/g, '@') : '') +
+      '&body=' + encodeURIComponent(text);
+    return reply(409, {
+      ok: false, phone: true, needs_link: false,
+      error: HOTMAIL_NOT_ON_PHONE + ' The draft was not saved - use the laptop for now.',
+      to, bcc: feeBcc() ? [feeBcc()] : [], subject: feeSubject(), html, text, mailto,
+      amount: v.amount, missing: missingOf(v),
+    });
+  });
+
+  // Not called by app.js; kept so the laptop API surface matches. Board names only
+  // (the laptop's hand-added list lives in C:\MooreOS\assist-surgeons.json, not the DB).
+  route('GET', '/api/assistant-fee/surgeons', () => {
+    const names = {};
+    all("SELECT DISTINCT surgeon FROM surg_sessions WHERE surgeon IS NOT NULL AND TRIM(surgeon) <> ''")
+      .forEach((r) => { const n = String(r.surgeon || '').trim(); if (n) names[n.toLowerCase()] = n; });
+    return { ok: true, surgeons: Object.values(names).sort((a, b) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x < y ? -1 : x > y ? 1 : 0; }) };
+  });
+})();
