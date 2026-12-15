@@ -6,4 +6,12 @@
         <li style="margin:10px 0">Close Safari and open <b>Assist</b> from its new icon.</li>
       </ol>
       <p style="font-size:15px;opacity:.8">Use the icon every time. What you enter there is kept on this phone, separately from Safari.</p>
-      <p style="margin-top:26px"><a href="#" id="webStay" style="color:#1B3464">Just look at it here in Safari</a></p>`;const show=()=>document.body.appendChild(d);document.body?show():document.addEventListener("DOMContentLoaded",show),d.querySelector("#webStay").onclick=ev=>{ev.preventDefault(),sessionStorage.setItem("webStay","1"),d.remove()}}try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch{}})();
+      <p style="margin-top:26px"><a href="#" id="webStay" style="color:#1B3464">Just look at it here in Safari</a></p>`;const show=()=>document.body.appendChild(d);document.body?show():document.addEventListener("DOMContentLoaded",show),d.querySelector("#webStay").onclick=ev=>{ev.preventDefault(),sessionStorage.setItem("webStay","1"),d.remove()}}if(/Android/i.test(navigator.userAgent)&&!standalone&&!sessionStorage.getItem("webStay")){const d=document.createElement("div");d.id="webInstall",d.style.cssText="position:fixed;inset:0;z-index:10002;background:#F3EFE4;color:#1B3464;padding:28px 22px;overflow:auto;font:17px/1.5 system-ui,sans-serif",d.innerHTML=`<h1 style="font-size:26px;margin:12px 0 6px">You are on an Android phone</h1>
+      <p>This page is the iPhone version. On Android, Assist is a real app that you download and install.</p>
+      <p style="margin:22px 0"><a href="test/" style="display:inline-block;background:#1B3464;color:#fff;font-weight:700;padding:14px 20px;border-radius:12px;text-decoration:none">Get the Android app</a></p>
+      <ol style="padding-left:22px">
+        <li style="margin:10px 0">On the next page tap <b>Download Assist for Android</b>.</li>
+        <li style="margin:10px 0">Open the download and tap <b>Install</b>. If Android asks, allow installs from this browser.</li>
+        <li style="margin:10px 0">Open <b>Assist New</b> from your apps.</li>
+      </ol>
+      <p style="margin-top:26px"><a href="#" id="webStay" style="color:#1B3464">Just look at it here in the browser</a></p>`;const show=()=>document.body.appendChild(d);document.body?show():document.addEventListener("DOMContentLoaded",show),d.querySelector("#webStay").onclick=ev=>{ev.preventDefault(),sessionStorage.setItem("webStay","1"),d.remove()}}try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch{}})();
