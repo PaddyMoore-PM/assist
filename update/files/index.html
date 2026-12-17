@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1B3464">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Assist">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="robots" content="noindex">
+<title>Assist</title>
+<link rel="manifest" href="static/manifest.webmanifest">
+<link rel="icon" href="static/icon-192.png">
+<link rel="apple-touch-icon" href="static/icon-192.png">
+<link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><small>Assisting</small><h1 id="title">Lists</h1></div>
+  <span class="pill" id="demoPill" hidden>Demo data</span>
+  <span class="pill" id="quietPill" hidden title="Automatic email sweeps are off">Sweeps off</span>
+</header>
+
+<main>
+  <!-- Sign in -->
+  <section class="view" id="view-signin">
+    <div class="card">
+      <h2>Sign in</h2>
+      <p class="meta">Enter the passphrase once on this device.</p>
+      <label for="passphrase">Passphrase</label>
+      <input id="passphrase" type="password" autocomplete="current-password" autocapitalize="none">
+      <p class="meta" id="signinError" style="color:var(--bad)"></p>
+      <button class="primary" id="signinBtn">Sign in</button>
+    </div>
+  </section>
+
+  <!-- Lists -->
+  <section class="view" id="view-lists">
+    <div class="toolbar">
+      <button class="primary" data-act="add-list">＋ Add list</button>
+      <button data-act="list-from-file">📋 From photo / PDF</button>
+      <button data-act="sweep">🔎 Search emails</button>
+      <button data-act="trips">✈ Trips away</button>
+      <button data-act="so-feed-go">🏥 Surgeonline lists</button>
+    </div>
+    <div class="viewrow">
+      <button data-act="toggle-past" id="pastBtn">Show past</button>
+      <button data-act="toggle-view" id="viewBtn">Show as a list</button>
+    </div>
+    <input type="file" id="listFile" accept="image/*,application/pdf" hidden>
+    <div id="listsBody"></div>
+  </section>
+
+  <!-- Requests -->
+  <section class="view" id="view-requests">
+    <div class="toolbar">
+      <select id="reqStatus">
+        <option value="pending">Waiting for an answer</option>
+        <option value="accepted">Accepted</option>
+        <option value="declined">Declined</option>
+        <option value="all">All</option>
+      </select>
+      <span class="grow"></span>
+      <button data-act="sweep">🔎 Search emails</button>
+    </div>
+    <div id="soFeed"></div>
+    <div id="reqBody"></div>
+  </section>
+
+  <!-- Billing -->
+  <section class="view" id="view-billing">
+    <div id="billTotals"></div>
+    <div class="toolbar">
+      <select id="billFilter">
+        <option value="todo">Needs action</option>
+        <option value="owing">Invoiced, not paid</option>
+        <option value="paid">Paid</option>
+        <option value="all">Everything</option>
+        <option value="hidden">Hidden / deleted</option>
+      </select>
+      <span class="grow"></span>
+      <button data-act="bill-scan">🔄 Check emails &amp; bank</button>
+      <button data-act="bill-so">🏥 Check Surgeonline</button>
+      <button data-act="bill-csv">⬇ Export</button>
+    </div>
+    <div id="billBody"></div>
+  </section>
+
+  <!-- Capture -->
+  <section class="view" id="view-capture">
+    <div class="card">
+      <h2>📷 Operation records</h2>
+      <p class="meta">Photograph the patient label and the item numbers, or Quick Share them to the Surgeononline folder. The numbers are read for you to check before they go on a booking.</p>
+      <div class="row" style="margin-top:10px">
+        <button class="primary" data-act="cap-photo">📷 Take photo</button>
+        <button data-act="cap-file">Choose photo or PDF</button>
+      </div>
+      <input type="file" id="capCamera" accept="image/*" capture="environment" hidden>
+      <input type="file" id="capFile" accept="image/*,application/pdf" hidden multiple>
+    </div>
+    <div id="capBody"></div>
+  </section>
+
+  <!-- More -->
+  <section class="view" id="view-more">
+    <div class="card"><h2>Connections</h2><div id="connBody" class="meta">Checking…</div></div>
+    <div class="card"><h2>Messages</h2><div id="msgBody" class="meta"></div></div>
+    <div class="card"><h2>Email watches</h2><div id="watchBody" class="meta"></div></div>
+    <div class="card">
+      <h2>This device</h2>
+      <div class="row"><button class="primary" data-act="pair">📱 Sign in my phone (QR code)</button><button data-act="install" id="installBtn" hidden>Install as an app</button><button data-act="signout">Sign out</button></div>
+    </div>
+  </section>
+</main>
+
+<nav class="tabbar" id="tabbar" hidden>
+  <button data-tab="lists"><span class="ico">🗓</span>Lists</button>
+  <button data-tab="requests"><span class="ico">✉</span>Requests<span id="reqBadge"></span></button>
+  <button data-tab="billing"><span class="ico">💳</span>Billing</button>
+  <button data-tab="capture"><span class="ico">📷</span>Capture<span id="capBadge"></span></button>
+  <button data-tab="more"><span class="ico">⋯</span>More</button>
+</nav>
+
+<dialog id="dlg"></dialog>
+<div class="toast" id="toast" role="status"></div>
+
+<script src="vendor/sql-wasm.js"></script>
+<script src="vendor/jspdf.umd.min.js"></script>
+<script src="local-api.js"></script>
+<script src="routes-lists.js"></script>
+<script src="routes-billing.js"></script>
+<script src="routes-misc.js"></script>
+<script src="static/app.js"></script>
+<script src="phone-shim.js"></script>
+<script src="phone-connect.js"></script>
+<script src="phone-mail.js"></script>
+<script src="phone-surgeonline.js"></script>
+<script src="phone-people.js"></script>
+<script src="phone-label.js"></script>
+<script src="phone-so-web.js"></script>
+<script src="phone-profile.js"></script>
+<script src="phone-web.js"></script>
+<script src="phone-ocr-web.js"></script>
+<script src="phone-lists.js"></script>
+<script src="phone-text.js"></script>
+<script src="phone-mm.js"></script>
+</body>
+</html>
